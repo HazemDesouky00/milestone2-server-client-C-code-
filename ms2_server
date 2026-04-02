@@ -1,0 +1,279 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <arpa/inet.h>
+#include <pthread.h>
+#include <openssl/aes.h>
+
+#define PORT 8080
+#define BUFFER_SIZE 1024
+#define AES_KEY_SIZE 16
+
+unsigned char AES_KEY_DATA[AES_KEY_SIZE] = "thisisasecretkey";
+
+int send_all(int sock, const void *buffer, int length) {
+    int total = 0;
+    const char *ptr = (const char *)buffer;
+
+    while (total < length) {
+        int sent = send(sock, ptr + total, length - total, 0);
+        if (sent <= 0) {
+            return -1;
+        }
+        total += sent;
+    }
+    return total;
+}
+
+int recv_all(int sock, void *buffer, int length) {
+    int total = 0;
+    char *ptr = (char *)buffer;
+
+    while (total < length) {
+        int received = recv(sock, ptr + total, length - total, 0);
+        if (received <= 0) {
+            return -1;
+        }
+        total += received;
+    }
+    return total;
+}
+
+int send_string(int sock, const char *str) {
+    int len = strlen(str);
+    int net_len = htonl(len);
+
+    if (send_all(sock, &net_len, sizeof(net_len)) < 0) return -1;
+    if (send_all(sock, str, len) < 0) return -1;
+
+    return 0;
+}
+
+int recv_string(int sock, char *buffer, int max_len) {
+    int net_len;
+
+    if (recv_all(sock, &net_len, sizeof(net_len)) < 0) return -1;
+
+    int len = ntohl(net_len);
+    if (len <= 0 || len >= max_len) return -1;
+
+    if (recv_all(sock, buffer, len) < 0) return -1;
+    buffer[len] = '\0';
+
+    return len;
+}
+
+int send_encrypted_message(int sock, const unsigned char *plaintext) {
+    AES_KEY enc_key;
+    unsigned char padded[BUFFER_SIZE];
+    unsigned char ciphertext[BUFFER_SIZE];
+
+    int plain_len = strlen((const char *)plaintext);
+    if (plain_len < 0 || plain_len >= BUFFER_SIZE) return -1;
+
+    int padded_len = ((plain_len / AES_BLOCK_SIZE) + 1) * AES_BLOCK_SIZE;
+
+    memset(padded, 0, sizeof(padded));
+    memcpy(padded, plaintext, plain_len);
+
+    unsigned char pad_value = padded_len - plain_len;
+    for (int i = plain_len; i < padded_len; i++) {
+        padded[i] = pad_value;
+    }
+
+    AES_set_encrypt_key(AES_KEY_DATA, 128, &enc_key);
+
+    for (int i = 0; i < padded_len; i += AES_BLOCK_SIZE) {
+        AES_ecb_encrypt(padded + i, ciphertext + i, &enc_key, AES_ENCRYPT);
+    }
+
+    int net_len = htonl(padded_len);
+
+    if (send_all(sock, &net_len, sizeof(net_len)) < 0) return -1;
+    if (send_all(sock, ciphertext, padded_len) < 0) return -1;
+
+    return 0;
+}
+
+int recv_encrypted_message(int sock, unsigned char *plaintext, int max_len) {
+    AES_KEY dec_key;
+    unsigned char ciphertext[BUFFER_SIZE];
+    unsigned char decrypted[BUFFER_SIZE];
+
+    int net_len;
+    if (recv_all(sock, &net_len, sizeof(net_len)) < 0) return -1;
+
+    int cipher_len = ntohl(net_len);
+    if (cipher_len <= 0 || cipher_len > BUFFER_SIZE || cipher_len % AES_BLOCK_SIZE != 0) {
+        return -1;
+    }
+
+    if (recv_all(sock, ciphertext, cipher_len) < 0) return -1;
+
+    printf("[Encrypted received] ");
+    for (int i = 0; i < cipher_len; i++) {
+        printf("%02X ", ciphertext[i]);
+    }
+    printf("\n");
+
+    AES_set_decrypt_key(AES_KEY_DATA, 128, &dec_key);
+
+    for (int i = 0; i < cipher_len; i += AES_BLOCK_SIZE) {
+        AES_ecb_encrypt(ciphertext + i, decrypted + i, &dec_key, AES_DECRYPT);
+    }
+
+    unsigned char pad_value = decrypted[cipher_len - 1];
+    if (pad_value <= 0 || pad_value > AES_BLOCK_SIZE) {
+        return -1;
+    }
+
+    int plain_len = cipher_len - pad_value;
+    if (plain_len < 0 || plain_len >= max_len) {
+        return -1;
+    }
+
+    memcpy(plaintext, decrypted, plain_len);
+    plaintext[plain_len] = '\0';
+
+    return plain_len;
+}
+
+int authenticate(const char *credentials) {
+    FILE *file = fopen("users.txt", "r");
+    if (file == NULL) {
+        perror("Could not open users.txt");
+        return 0;
+    }
+
+    char line[256];
+
+    while (fgets(line, sizeof(line), file)) {
+        line[strcspn(line, "\r\n")] = '\0';
+
+        if (strcmp(line, credentials) == 0) {
+            fclose(file);
+            return 1;
+        }
+    }
+
+    fclose(file);
+    return 0;
+}
+
+void *handle_client(void *arg) {
+    int client_sock = *((int *)arg);
+    free(arg);
+
+    char credentials[256];
+    unsigned char message[BUFFER_SIZE];
+
+    if (recv_string(client_sock, credentials, sizeof(credentials)) < 0) {
+        printf("[Thread %lu] Failed to receive credentials\n", pthread_self());
+        close(client_sock);
+        pthread_exit(NULL);
+    }
+
+    printf("[Thread %lu] Authentication attempt: %s\n", pthread_self(), credentials);
+
+    if (!authenticate(credentials)) {
+        send_string(client_sock, "AUTH_FAIL");
+        printf("[Thread %lu] Authentication failed\n", pthread_self());
+        close(client_sock);
+        pthread_exit(NULL);
+    }
+
+    send_string(client_sock, "AUTH_OK");
+    printf("[Thread %lu] Authentication successful\n", pthread_self());
+
+    while (1) {
+        int result = recv_encrypted_message(client_sock, message, sizeof(message));
+        if (result < 0) {
+            printf("[Thread %lu] Client disconnected or receive failed\n", pthread_self());
+            break;
+        }
+
+        printf("[Thread %lu] Decrypted message: %s\n", pthread_self(), message);
+
+        if (strcmp((char *)message, "exit") == 0) {
+            printf("[Thread %lu] Client requested exit\n", pthread_self());
+            break;
+        }
+
+        if (send_encrypted_message(client_sock, message) < 0) {
+            printf("[Thread %lu] Failed to send reply\n", pthread_self());
+            break;
+        }
+    }
+
+    close(client_sock);
+    printf("[Thread %lu] Thread closing\n", pthread_self());
+    pthread_exit(NULL);
+}
+
+int main() {
+    int server_fd;
+    struct sockaddr_in address;
+    socklen_t addrlen = sizeof(address);
+
+    server_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (server_fd < 0) {
+        perror("Socket failed");
+        exit(EXIT_FAILURE);
+    }
+
+    int opt = 1;
+    if (setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) {
+        perror("setsockopt failed");
+        close(server_fd);
+        exit(EXIT_FAILURE);
+    }
+
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = INADDR_ANY;
+    address.sin_port = htons(PORT);
+
+    if (bind(server_fd, (struct sockaddr *)&address, sizeof(address)) < 0) {
+        perror("Bind failed");
+        close(server_fd);
+        exit(EXIT_FAILURE);
+    }
+
+    if (listen(server_fd, 10) < 0) {
+        perror("Listen failed");
+        close(server_fd);
+        exit(EXIT_FAILURE);
+    }
+
+    printf("Multi-threaded AES server listening on port %d...\n", PORT);
+
+    while (1) {
+        int *client_sock = malloc(sizeof(int));
+        if (client_sock == NULL) {
+            perror("malloc failed");
+            continue;
+        }
+
+        *client_sock = accept(server_fd, (struct sockaddr *)&address, &addrlen);
+        if (*client_sock < 0) {
+            perror("Accept failed");
+            free(client_sock);
+            continue;
+        }
+
+        printf("[Main] New client connected\n");
+
+        pthread_t tid;
+        if (pthread_create(&tid, NULL, handle_client, client_sock) != 0) {
+            perror("pthread_create failed");
+            close(*client_sock);
+            free(client_sock);
+            continue;
+        }
+
+        pthread_detach(tid);
+    }
+
+    close(server_fd);
+    return 0;
+}
