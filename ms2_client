@@ -1,0 +1,231 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <arpa/inet.h>
+#include <openssl/aes.h>
+
+#define PORT 8080
+#define BUFFER_SIZE 1024
+#define AES_KEY_SIZE 16
+
+unsigned char AES_KEY_DATA[AES_KEY_SIZE] = "thisisasecretkey";
+
+int send_all(int sock, const void *buffer, int length) {
+    int total = 0;
+    const char *ptr = (const char *)buffer;
+
+    while (total < length) {
+        int sent = send(sock, ptr + total, length - total, 0);
+        if (sent <= 0) {
+            return -1;
+        }
+        total += sent;
+    }
+    return total;
+}
+
+int recv_all(int sock, void *buffer, int length) {
+    int total = 0;
+    char *ptr = (char *)buffer;
+
+    while (total < length) {
+        int received = recv(sock, ptr + total, length - total, 0);
+        if (received <= 0) {
+            return -1;
+        }
+        total += received;
+    }
+    return total;
+}
+
+int send_string(int sock, const char *str) {
+    int len = strlen(str);
+    int net_len = htonl(len);
+
+    if (send_all(sock, &net_len, sizeof(net_len)) < 0) return -1;
+    if (send_all(sock, str, len) < 0) return -1;
+
+    return 0;
+}
+
+int recv_string(int sock, char *buffer, int max_len) {
+    int net_len;
+
+    if (recv_all(sock, &net_len, sizeof(net_len)) < 0) return -1;
+
+    int len = ntohl(net_len);
+    if (len <= 0 || len >= max_len) return -1;
+
+    if (recv_all(sock, buffer, len) < 0) return -1;
+    buffer[len] = '\0';
+
+    return len;
+}
+
+int send_encrypted_message(int sock, const unsigned char *plaintext) {
+    AES_KEY enc_key;
+    unsigned char padded[BUFFER_SIZE];
+    unsigned char ciphertext[BUFFER_SIZE];
+
+    int plain_len = strlen((const char *)plaintext);
+    if (plain_len < 0 || plain_len >= BUFFER_SIZE) return -1;
+
+    int padded_len = ((plain_len / AES_BLOCK_SIZE) + 1) * AES_BLOCK_SIZE;
+
+    memset(padded, 0, sizeof(padded));
+    memcpy(padded, plaintext, plain_len);
+
+    unsigned char pad_value = padded_len - plain_len;
+    for (int i = plain_len; i < padded_len; i++) {
+        padded[i] = pad_value;
+    }
+
+    AES_set_encrypt_key(AES_KEY_DATA, 128, &enc_key);
+
+    for (int i = 0; i < padded_len; i += AES_BLOCK_SIZE) {
+        AES_ecb_encrypt(padded + i, ciphertext + i, &enc_key, AES_ENCRYPT);
+    }
+
+    int net_len = htonl(padded_len);
+
+    if (send_all(sock, &net_len, sizeof(net_len)) < 0) return -1;
+    if (send_all(sock, ciphertext, padded_len) < 0) return -1;
+
+    return 0;
+}
+
+int recv_encrypted_message(int sock, unsigned char *plaintext, int max_len) {
+    AES_KEY dec_key;
+    unsigned char ciphertext[BUFFER_SIZE];
+    unsigned char decrypted[BUFFER_SIZE];
+
+    int net_len;
+    if (recv_all(sock, &net_len, sizeof(net_len)) < 0) return -1;
+
+    int cipher_len = ntohl(net_len);
+    if (cipher_len <= 0 || cipher_len > BUFFER_SIZE || cipher_len % AES_BLOCK_SIZE != 0) {
+        return -1;
+    }
+
+    if (recv_all(sock, ciphertext, cipher_len) < 0) return -1;
+
+    printf("Received encrypted: ");
+    for (int i = 0; i < cipher_len; i++) {
+        printf("%02X ", ciphertext[i]);
+    }
+    printf("\n");
+
+    AES_set_decrypt_key(AES_KEY_DATA, 128, &dec_key);
+
+    for (int i = 0; i < cipher_len; i += AES_BLOCK_SIZE) {
+        AES_ecb_encrypt(ciphertext + i, decrypted + i, &dec_key, AES_DECRYPT);
+    }
+
+    unsigned char pad_value = decrypted[cipher_len - 1];
+    if (pad_value <= 0 || pad_value > AES_BLOCK_SIZE) {
+        return -1;
+    }
+
+    int plain_len = cipher_len - pad_value;
+    if (plain_len < 0 || plain_len >= max_len) {
+        return -1;
+    }
+
+    memcpy(plaintext, decrypted, plain_len);
+    plaintext[plain_len] = '\0';
+
+    return plain_len;
+}
+
+int main() {
+    int sock;
+    struct sockaddr_in server_address;
+
+    char username[128];
+    char password[128];
+    char credentials[256];
+    char auth_response[64];
+    char input[BUFFER_SIZE];
+    unsigned char decrypted_reply[BUFFER_SIZE];
+
+    printf("Enter username: ");
+    scanf("%127s", username);
+
+    printf("Enter password: ");
+    scanf("%127s", password);
+
+    snprintf(credentials, sizeof(credentials), "%s:%s", username, password);
+
+    sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (sock < 0) {
+        perror("Socket failed");
+        exit(EXIT_FAILURE);
+    }
+
+    server_address.sin_family = AF_INET;
+    server_address.sin_port = htons(PORT);
+
+    if (inet_pton(AF_INET, "127.0.0.1", &server_address.sin_addr) <= 0) {
+        perror("Invalid address");
+        close(sock);
+        exit(EXIT_FAILURE);
+    }
+
+    if (connect(sock, (struct sockaddr *)&server_address, sizeof(server_address)) < 0) {
+        perror("Connection failed");
+        close(sock);
+        exit(EXIT_FAILURE);
+    }
+
+    if (send_string(sock, credentials) < 0) {
+        perror("Failed to send credentials");
+        close(sock);
+        exit(EXIT_FAILURE);
+    }
+
+    if (recv_string(sock, auth_response, sizeof(auth_response)) < 0) {
+        perror("Failed to receive auth response");
+        close(sock);
+        exit(EXIT_FAILURE);
+    }
+
+    if (strcmp(auth_response, "AUTH_OK") != 0) {
+        printf("Authentication failed! Server rejected credentials.\n");
+        close(sock);
+        return 1;
+    }
+
+    printf("Authenticated successfully!\n");
+
+    getchar();
+
+    while (1) {
+        printf("Enter message (type 'exit' to quit): ");
+
+        if (fgets(input, sizeof(input), stdin) == NULL) {
+            break;
+        }
+
+        input[strcspn(input, "\n")] = '\0';
+
+        if (send_encrypted_message(sock, (unsigned char *)input) < 0) {
+            perror("Failed to send encrypted message");
+            break;
+        }
+
+        if (strcmp(input, "exit") == 0) {
+            break;
+        }
+
+        if (recv_encrypted_message(sock, decrypted_reply, sizeof(decrypted_reply)) < 0) {
+            perror("Failed to receive encrypted reply");
+            break;
+        }
+
+        printf("Decrypted - Server says: %s\n", decrypted_reply);
+    }
+
+    close(sock);
+    return 0;
+}
